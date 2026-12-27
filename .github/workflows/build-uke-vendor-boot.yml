@@ -121,7 +121,7 @@ jobs:
             --filter=blob:none --no-checkout \
             https://github.com/tianocore/edk2.git "$edk2"
           git -C "$edk2" sparse-checkout init --cone
-          git -C "$edk2" sparse-checkout set BaseTools/Source/C
+          git -C "$edk2" sparse-checkout set BaseTools/Source/C MdePkg/Include
           git -C "$edk2" checkout --quiet --detach "${EDK2_COMMIT}"
           test "$(git -C "$edk2" rev-parse HEAD)" = "${EDK2_COMMIT}"
           make -C "$edk2/BaseTools/Source/C" -j"$(sysctl -n hw.ncpu)" TianoCompress
