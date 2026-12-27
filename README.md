@@ -1,6 +1,6 @@
 # Xiaomi Pad 7（UKE 8GB+256GB）macOS 种子 / vendor_boot 云端构建
 
-这个仓库是一个 **GitHub Actions 工作流**：不需要你自己的 Mac，在 GitHub 提供的 `macos-26` 运行器上，把 [yunbim/UniXNU-uke-macos](https://github.com/yunbim/UniXNU-uke-macos) v0.1.0 发布版 `vendor_boot` 内置的 **108 GiB** 种子扩成 **220 GiB**，再重打包出 `vendor_boot_uke_220gib.img` 并上传为可下载的 Artifact。
+这个仓库是一个 **GitHub Actions 工作流**：不需要你自己的 Mac，在 GitHub 提供的 `macos-15-intel` 运行器上，把 [yunbim/UniXNU-uke-macos](https://github.com/yunbim/UniXNU-uke-macos) v0.1.0 发布版 `vendor_boot` 内置的 **108 GiB** 种子扩成 **220 GiB**，再重打包出 `vendor_boot_uke_220gib.img` 并上传为可下载的 Artifact。
 
 > **重要：** 原项目只发布了 8GB+128GB（108 GiB Data）的版本。本工作流生成的 220 GiB 版本是按其分区预算推算的 **8GB+256GB 候选镜像，没有在真机上验证过**。工作流只负责构建，不会连接或刷写你的设备。刷机前请自行决定是否承担变砖/数据清空风险。
 
@@ -84,7 +84,7 @@ seed-report.json                   # 增长后种子的 packed_ramdisk 校验元
 
 - 这是第三方、单人维护、刚发布不久的移植项目。原仓库发布 manifest 明确标注清理后未重新做真机回归（`hardware_retested_after_cleanup: false`），本工作流又额外改动了种子大小，因此 256GB 版本需要你自己承担首次验证风险。
 - 上游脚本里的“Data seed 身份”与 APFS 容器 UUID/大小相关；从 108 GiB 扩到 220 GiB 会得到新的种子与存储身份，这是预期行为，但意味着不能把它当作原 108 GiB 种子的等价替换。
-- 工作流固定了源码提交和发布资产哈希。如果上游删除 v0.1.0 资产、改写 tag 或 `macos-26` 运行器镜像变化，构建可能失败；此时不要盲目改成未验证的 `main`，应先重新审查差异。
+- 工作流固定了源码提交和发布资产哈希。如果上游删除 v0.1.0 资产、改写 tag 或 `macos-15-intel` 运行器镜像变化，构建可能失败；此时不要盲目改成未验证的 `main`，应先重新审查差异。
 
 ## 本地检查
 
