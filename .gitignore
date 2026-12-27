@@ -1,0 +1,9 @@
+# Local build outputs and scratch files
+work/
+artifacts/
+*.dbr
+*.img
+*.zip
+__pycache__/
+*.pyc
+.DS_Store
