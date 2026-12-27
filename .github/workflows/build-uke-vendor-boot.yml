@@ -1,0 +1,291 @@
+name: Build UKE 8+256 vendor_boot
+
+on:
+  workflow_dispatch:
+    inputs:
+      grow_gib:
+        description: "Target APFS Data seed size in GiB (109-220; 220 is recommended for Xiaomi Pad 7 8+256)"
+        required: true
+        default: "220"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uke-256g-${{ github.ref }}-${{ inputs.grow_gib }}
+  cancel-in-progress: false
+
+env:
+  PORT_REPOSITORY: yunbim/UniXNU-uke-macos
+  PORT_COMMIT: 7486a3aeccd58f4cda8c1e7701895e18d2908b03
+  UPSTREAM_REPOSITORY: UniXNU/UniXNU
+  UPSTREAM_COMMIT: e839161d2405ef2fcb4bea26ba72e6203aabc1bf
+  EDK2_TAG: edk2-stable202611
+  EDK2_COMMIT: 556dcfb466e9f05affeaff881d738807f8156d3c
+  RELEASE_TAG: v0.1.0
+  RELEASE_BOOT_SHA256: 6ca68b0f9dc261969d648af66a81779a5ddcac28fcb23db247fc5883ab1f5fe8
+  RELEASE_VENDOR_BOOT_SHA256: e378d817c49e3622cfa71e99981dd19de03ab85faade8ff94c315b4ba7e8af2f
+  USERDATA_BYTES: "241617055744"
+  MAX_TARGET_GIB: "220"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out this workflow repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+
+      - name: Check out pinned port and upstream sources
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout \
+            "https://github.com/${PORT_REPOSITORY}.git" src/port
+          git -C src/port checkout --detach "${PORT_COMMIT}"
+          git clone --filter=blob:none --no-checkout \
+            "https://github.com/${UPSTREAM_REPOSITORY}.git" src/upstream
+          git -C src/upstream checkout --detach "${UPSTREAM_COMMIT}"
+          git -C src/upstream submodule update --init --depth 1 drivers/DarwinBoot
+          test -f src/port/tools/repack-payload.py
+          test -f src/upstream/scripts/seed-data-grow.py
+          test -f src/upstream/drivers/DarwinBoot/Test/packed_ramdisk.py
+          {
+            echo "PORT_COMMIT=$(git -C src/port rev-parse HEAD)"
+            echo "UPSTREAM_COMMIT=$(git -C src/upstream rev-parse HEAD)"
+            echo "DARWINBOOT_COMMIT=$(git -C src/upstream/drivers/DarwinBoot rev-parse HEAD)"
+          } | tee -a "$GITHUB_ENV"
+
+      - name: Validate target seed size
+        id: validate
+        env:
+          TARGET_INPUT: ${{ inputs.grow_gib }}
+        run: |
+          python3 - <<'PY'
+          import os
+
+          GIB = 1024 ** 3
+          MIB = 1024 ** 2
+          PAGE = 4096
+          RESERVE = 1024 * MIB
+          GUARD = 4 * MIB
+
+          raw = os.environ["TARGET_INPUT"].strip()
+          if not raw.isdigit():
+              raise SystemExit(f"grow_gib must be a whole number, got: {raw!r}")
+          gib = int(raw)
+          maximum = int(os.environ["MAX_TARGET_GIB"])
+          if gib < 109 or gib > maximum:
+              raise SystemExit(
+                  f"grow_gib must be between 109 and {maximum} GiB; got {gib}. "
+                  "The 220 GiB cap is deliberate: the 8+256 layout is not hardware-tested."
+              )
+
+          pages = gib * GIB // PAGE
+          bitmap_pages = (pages + 8 * PAGE - 1) // (8 * PAGE)
+          store_bytes = (1 + bitmap_pages + pages) * PAGE
+          needed = store_bytes + RESERVE + GUARD
+          userdata = int(os.environ["USERDATA_BYTES"])
+          margin = userdata - needed
+          print(f"userdata partition: {userdata} bytes ({userdata / GIB:.3f} GiB)")
+          print(f"target logical seed: {gib} GiB")
+          print(f"packed seed window (including header/bitmap): {store_bytes / GIB:.5f} GiB")
+          print(f"seed window + 1 GiB log reserve + 4 MiB guard: {needed / GIB:.5f} GiB")
+          print(f"remaining margin: {margin} bytes ({margin / GIB:.5f} GiB)")
+          if margin <= 0:
+              raise SystemExit("Target seed does not fit the recorded userdata partition")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"gib={gib}\n")
+          PY
+
+      - name: Install mtools
+        run: brew install mtools
+
+      - name: Build EDK II TianoCompress
+        run: |
+          set -euo pipefail
+          edk2="$RUNNER_TEMP/edk2"
+          git clone --quiet --depth 1 --branch "${EDK2_TAG}" \
+            --filter=blob:none --no-checkout \
+            https://github.com/tianocore/edk2.git "$edk2"
+          git -C "$edk2" sparse-checkout init --cone
+          git -C "$edk2" sparse-checkout set BaseTools/Source/C
+          git -C "$edk2" checkout --quiet --detach "${EDK2_COMMIT}"
+          test "$(git -C "$edk2" rev-parse HEAD)" = "${EDK2_COMMIT}"
+          make -C "$edk2/BaseTools/Source/C" -j"$(sysctl -n hw.ncpu)" TianoCompress
+          TIANO="$edk2/BaseTools/Source/C/bin/TianoCompress"
+          test -x "$TIANO"
+          echo "TIANO_COMPRESS=$TIANO" >> "$GITHUB_ENV"
+          echo "Built TianoCompress at $TIANO"
+
+      - name: Download and verify release images
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          base="https://github.com/${PORT_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          for asset in boot_uke.img vendor_boot_uke.img; do
+            curl --fail --location --retry 3 --retry-delay 5 \
+              --silent --show-error \
+              --output "work/${asset}" "${base}/${asset}"
+          done
+          printf '%s  %s\n' "$RELEASE_BOOT_SHA256" work/boot_uke.img \
+            | shasum -a 256 -c -
+          printf '%s  %s\n' "$RELEASE_VENDOR_BOOT_SHA256" work/vendor_boot_uke.img \
+            | shasum -a 256 -c -
+
+      - name: Extract existing 108 GiB seed from vendor_boot
+        run: |
+          set -euo pipefail
+          python3 scripts/extract_seed.py \
+            --vendor-boot work/vendor_boot_uke.img \
+            --port-dir src/port \
+            --upstream-dir src/upstream \
+            --tiano "$TIANO_COMPRESS" \
+            --expect-gib 108 \
+            --output work/base-108gib.dbr
+
+      - name: Grow seed using the macOS runner
+        env:
+          TARGET_GIB: ${{ steps.validate.outputs.gib }}
+        run: |
+          set -euo pipefail
+          python3 src/upstream/scripts/seed-data-grow.py \
+            --gib "$TARGET_GIB" \
+            work/base-108gib.dbr \
+            "work/data-seed-${TARGET_GIB}gib.dbr"
+
+      - name: Verify grown seed
+        env:
+          TARGET_GIB: ${{ steps.validate.outputs.gib }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "src/upstream/drivers/DarwinBoot/Test")
+          import packed_ramdisk
+
+          target_gib = int(os.environ["TARGET_GIB"])
+          path = Path(f"work/data-seed-{target_gib}gib.dbr")
+          blob = path.read_bytes()
+          logical, extents = packed_ramdisk.regions(blob)
+          expected_logical = target_gib * 1024 ** 3
+          if logical != expected_logical:
+              raise SystemExit(f"logical size mismatch: got {logical}, expected {expected_logical}")
+          if len(blob) > packed_ramdisk.MAX_INPUT:
+              raise SystemExit(f"packed seed exceeds packed_ramdisk.MAX_INPUT: {len(blob)}")
+          metadata, _header = packed_ramdisk.inspect(path)
+          report = {
+              "target_gib": target_gib,
+              "logical_bytes": logical,
+              "encoded_bytes": len(blob),
+              "encoded_sha256": hashlib.sha256(blob).hexdigest(),
+              "extent_count": len(extents),
+              "packed_ramdisk_metadata": metadata,
+          }
+          print(json.dumps(report, indent=2))
+          Path("work/seed-report.json").write_text(
+              json.dumps(report, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - name: Repack vendor_boot with grown seed
+        env:
+          TARGET_GIB: ${{ steps.validate.outputs.gib }}
+        run: |
+          set -euo pipefail
+          python3 src/port/tools/repack-payload.py \
+            --vendor-boot work/vendor_boot_uke.img \
+            --seed "work/data-seed-${TARGET_GIB}gib.dbr" \
+            --tiano "$TIANO_COMPRESS" \
+            --output "work/vendor_boot_uke_${TARGET_GIB}gib.img"
+
+      - name: Verify the seed embedded in the final vendor_boot
+        env:
+          TARGET_GIB: ${{ steps.validate.outputs.gib }}
+        run: |
+          set -euo pipefail
+          image="work/vendor_boot_uke_${TARGET_GIB}gib.img"
+          test "$(stat -f%z "$image")" = "100663296"
+          python3 scripts/extract_seed.py \
+            --vendor-boot "$image" \
+            --port-dir src/port \
+            --upstream-dir src/upstream \
+            --tiano "$TIANO_COMPRESS" \
+            --expect-gib "$TARGET_GIB" \
+            --output work/embedded-seed.dbr
+          cmp work/embedded-seed.dbr "work/data-seed-${TARGET_GIB}gib.dbr"
+          echo "Embedded seed matches the grown seed byte-for-byte."
+
+      - name: Generate checksums and build notes
+        env:
+          TARGET_GIB: ${{ steps.validate.outputs.gib }}
+        run: |
+          set -euo pipefail
+          cd work
+          shasum -a 256 \
+            boot_uke.img \
+            "data-seed-${TARGET_GIB}gib.dbr" \
+            "vendor_boot_uke_${TARGET_GIB}gib.img" \
+            > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+          cat SHA256SUMS
+          cat > BUILD-INFO.txt <<EOF
+          Device: Xiaomi Pad 7 / POCO Pad X1 (uke), 8 GiB RAM + 256 GiB storage
+          Source firmware baseline: HyperOS 4.0.5.0.XOZCNXM
+          Port: ${PORT_REPOSITORY} @ ${PORT_COMMIT} (release ${RELEASE_TAG})
+          Upstream seed tool: ${UPSTREAM_REPOSITORY} @ ${UPSTREAM_COMMIT}
+          DarwinBoot: ${DARWINBOOT_COMMIT}
+          Target APFS Data seed: ${TARGET_GIB} GiB logical
+          Recorded userdata partition size: ${USERDATA_BYTES} bytes
+          Runner: macOS 26 (GitHub Actions), EDK2 ${EDK2_TAG} (${EDK2_COMMIT})
+          Warning: the 220 GiB layout and the resulting image have NOT been tested on real hardware.
+          Warning: flashing the images erases user data and replaces Android on both slots.
+          EOF
+
+      - name: Upload built images and receipts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: uke-256g-vendor-boot-${{ steps.validate.outputs.gib }}gib
+          path: |
+            work/boot_uke.img
+            work/data-seed-${{ steps.validate.outputs.gib }}gib.dbr
+            work/vendor_boot_uke_${{ steps.validate.outputs.gib }}gib.img
+            work/SHA256SUMS
+            work/BUILD-INFO.txt
+            work/seed-report.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Write workflow summary
+        env:
+          TARGET_GIB: ${{ steps.validate.outputs.gib }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## UKE 8+256 build completed
+
+          - Artifact: \`uke-256g-vendor-boot-${TARGET_GIB}gib\`
+          - Seed: \`data-seed-${TARGET_GIB}gib.dbr\`
+          - Image: \`vendor_boot_uke_${TARGET_GIB}gib.img\`
+          - Downloaded files: open the run's **Artifacts** section. No images are attached to the workflow logs.
+
+          **Before flashing:** back up your own \`boot_a/b\` and \`vendor_boot_a/b\`, and remember that booting macOS erases user data. Only the four boot/vendor_boot partitions named in the project README should be flashed.
+
+          This build has **not** been validated on a physical 8+256 UKE. It is a reasoned 220 GiB extrapolation from the project's 108 GiB / 128 GiB release.
+          EOF
